@@ -76,11 +76,15 @@ jobs:
           fi
 
       - name: Send Telegram notification
-        if: ${{ (steps.check.outputs.synced == 'true' || github.event_name == 'workflow_dispatch') && secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
+        if: ${{ steps.check.outputs.synced == 'true' || github.event_name == 'workflow_dispatch' }}
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
           if [ "${{ steps.check.outputs.synced }}" = "true" ]; then
             TEXT="🔄 *Whatsie Upstream Update*%0A• New commits: *${{ steps.check.outputs.new_count }}*%0A• Latest: \`${{ steps.check.outputs.latest_msg }}\`%0A• PR: ${{ steps.pr.outputs.pr_status }} ${{ steps.pr.outputs.pr_url }}"
           else

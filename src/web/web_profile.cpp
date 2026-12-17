@@ -1,5 +1,6 @@
 #include "web/web_profile.h"
 
+#include "core/accounts/account_manager.h"
 #include "core/settings/settings.h"
 #include "core/spellcheck.h"
 #include "core/theme/theme_service.h"
@@ -22,12 +23,22 @@ namespace whatsie::web {
 
 namespace {
 constexpr auto kProfileName = "whatsie";
+
+QString storageProfileName(const QString& accountId)
+{
+    if (accountId.isEmpty() || accountId == QLatin1StringView("default")) {
+        return QString::fromLatin1(kProfileName);
+    }
+    return QString::fromLatin1(kProfileName) + u"-"_s + accountId;
+}
 } // namespace
 
-WebProfile::WebProfile(core::Settings& settings, core::ThemeService& theme, QObject* parent)
-    : QWebEngineProfile(QString::fromLatin1(kProfileName), parent)
+WebProfile::WebProfile(core::Settings& settings, core::ThemeService& theme, const QString& accountId,
+                       QObject* parent)
+    : QWebEngineProfile(storageProfileName(accountId), parent)
     , m_settings(settings)
     , m_theme(theme)
+    , m_accountId(accountId.isEmpty() ? u"default"_s : accountId)
     , m_bridge(std::make_unique<Bridge>())
     , m_scripts(std::make_unique<ScriptBundle>(*this))
 {
@@ -72,9 +83,8 @@ WebProfile::~WebProfile() = default;
 
 void WebProfile::configureStorage()
 {
-    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    const QString storage = base + u"/profile"_s;
-    const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + u"/profile"_s;
+    const QString storage = core::AccountManager::accountDataPath(m_accountId);
+    const QString cache = core::AccountManager::accountCachePath(m_accountId);
     QDir().mkpath(storage);
     QDir().mkpath(cache);
 

@@ -6,6 +6,8 @@ find_package(Qt6 ${WHATSIE_QT_MIN_VERSION} REQUIRED COMPONENTS Concurrent)
 qt_add_library(whatsie_ui STATIC
     about_dialog.cpp
     about_dialog.h
+    account_bar.cpp
+    account_bar.h
     bug_report_dialog.cpp
     bug_report_dialog.h
     actions.cpp

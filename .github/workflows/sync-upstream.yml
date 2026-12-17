@@ -1,0 +1,93 @@
+name: Sync Upstream & Notify Telegram
+
+on:
+  schedule:
+    # Runs daily at 02:00 UTC (09:00 WIB)
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: https://github.com/keshavbhatt/whatsie.git
+      UPSTREAM_BRANCH: main
+      TARGET_BRANCH: feat/account-manager
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream and check for updates
+        id: check
+        run: |
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch upstream "$UPSTREAM_BRANCH"
+
+          NEW_COUNT=$(git rev-list --count HEAD..upstream/"$UPSTREAM_BRANCH")
+          echo "new_count=$NEW_COUNT" >> "$GITHUB_OUTPUT"
+
+          if [ "$NEW_COUNT" -gt 0 ]; then
+            LATEST_MSG=$(git log -1 --pretty=format:"%h - %s" upstream/"$UPSTREAM_BRANCH")
+            echo "latest_msg=$LATEST_MSG" >> "$GITHUB_OUTPUT"
+
+            git merge --ff-only upstream/"$UPSTREAM_BRANCH" || git merge --no-edit upstream/"$UPSTREAM_BRANCH"
+            git push origin main
+            echo "synced=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update PR to custom branch
+        id: pr
+        if: steps.check.outputs.synced == 'true'
+        run: |
+          if ! git ls-remote --exit-code --heads origin "$TARGET_BRANCH" >/dev/null 2>&1; then
+            echo "pr_status=Target branch $TARGET_BRANCH not pushed yet" >> "$GITHUB_OUTPUT"
+            echo "pr_url=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          EXISTING_PR=$(gh pr list --base "$TARGET_BRANCH" --head main --state open --json url --jq '.[0].url // ""')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "pr_status=Updated existing PR" >> "$GITHUB_OUTPUT"
+            echo "pr_url=$EXISTING_PR" >> "$GITHUB_OUTPUT"
+          else
+            PR_URL=$(gh pr create \
+              --base "$TARGET_BRANCH" \
+              --head main \
+              --title "chore: sync upstream keshavbhatt/whatsie" \
+              --body "Automated sync from \`keshavbhatt/whatsie\` (${{ steps.check.outputs.new_count }} new commit(s)). Latest: \`${{ steps.check.outputs.latest_msg }}\`")
+            echo "pr_status=Created new PR" >> "$GITHUB_OUTPUT"
+            echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Send Telegram notification
+        if: ${{ (steps.check.outputs.synced == 'true' || github.event_name == 'workflow_dispatch') && secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ steps.check.outputs.synced }}" = "true" ]; then
+            TEXT="🔄 *Whatsie Upstream Update*%0A• New commits: *${{ steps.check.outputs.new_count }}*%0A• Latest: \`${{ steps.check.outputs.latest_msg }}\`%0A• PR: ${{ steps.pr.outputs.pr_status }} ${{ steps.pr.outputs.pr_url }}"
+          else
+            TEXT="✅ *Whatsie Sync Check*%0AAlready up to date with \`keshavbhatt/whatsie\`."
+          fi
+
+          curl -fsS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${CHAT_ID}" \
+            -d "text=${TEXT}" \
+            -d "parse_mode=Markdown"

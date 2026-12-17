@@ -1,15 +1,18 @@
 #include "ui/main_window.h"
 
+#include "core/accounts/account_manager.h"
 #include "core/app_lock.h"
 #include "core/navigation_policy.h"
 #include "core/notifications/dnd_controller.h"
 #include "core/notifications/notification_service.h"
 #include "core/settings/settings.h"
+#include "core/storage_policy.h"
 #include "core/theme/theme_service.h"
 #include "core/zoom_policy.h"
 #include "platform/autostart.h"
 #include "platform/launcher_badge.h"
 #include "ui/about_dialog.h"
+#include "ui/account_bar.h"
 #include "ui/actions.h"
 #include "ui/downloads_hub.h"
 #include "ui/lock_screen.h"
@@ -42,6 +45,7 @@
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <QWebEngineDesktopMediaRequest>
 #include <QWebEnginePage>
 #include <QWebEnginePermission>
@@ -75,10 +79,15 @@ MainWindow::MainWindow(core::Settings& settings, core::ThemeService& theme, QWid
 {
     setupUi();
     connectActions();
-    connectWebView();
     restoreWindowState();
     applyMinimumSize();
-    m_webView->loadWhatsApp();
+
+    for (const core::Account& acc : m_accountManager->accounts()) {
+        if (acc.keepAlive && acc.id != m_accountManager->activeAccountId()) {
+            ensureWebView(acc.id);
+        }
+    }
+    switchAccount(m_accountManager->activeAccountId());
 
     // Never veto a session logout/shutdown (W#66).
     connect(
@@ -107,21 +116,46 @@ void MainWindow::setupUi()
     // be symbolic/badged, which looks poor in a title bar.
     setWindowIcon(QIcon(u":/icons/whatsie.svg"_s));
 
-    m_webView = new web::WebView(m_settings, m_theme, this);
+    m_accountManager = new core::AccountManager(this);
+    m_accountBar = new AccountBar(*m_accountManager, m_theme, this);
+    m_webStack = new QStackedWidget(this);
+
+    m_webContainer = new QWidget(this);
+    auto* webLayout = new QVBoxLayout(m_webContainer);
+    webLayout->setContentsMargins(0, 0, 0, 0);
+    webLayout->setSpacing(0);
+    webLayout->addWidget(m_accountBar);
+    webLayout->addWidget(m_webStack, 1);
+
     m_lockScreen = new LockScreen(this);
     m_stack = new QStackedWidget(this);
-    m_stack->addWidget(m_webView);    // index 0
-    m_stack->addWidget(m_lockScreen); // index 1
+    m_stack->addWidget(m_webContainer); // index 0
+    m_stack->addWidget(m_lockScreen);   // index 1
     setCentralWidget(m_stack);
     m_fullScreenHint = new web::FullScreenHint(this);
-    m_webView->page()->setBackgroundColor(whatsappPageBackground(m_theme.isDark()));
     connect(&m_theme, &core::ThemeService::effectiveSchemeChanged, this, [this](Qt::ColorScheme) {
-        m_webView->page()->setBackgroundColor(whatsappPageBackground(m_theme.isDark()));
+        const QColor bg = whatsappPageBackground(m_theme.isDark());
+        for (web::WebView* view : std::as_const(m_webViews)) {
+            view->page()->setBackgroundColor(bg);
+        }
     });
 
-    m_notifications = new NotificationHub(m_settings, *m_dnd, *m_tray, *m_webView, this);
+    m_notifications = new NotificationHub(m_settings, *m_dnd, *m_tray, this);
     connect(m_notifications, &NotificationHub::activated, this, &MainWindow::showAndRaise);
-    m_downloads = new DownloadsHub(m_settings, m_notifications->service(), *m_webView, this, this);
+    m_downloads = new DownloadsHub(m_settings, m_notifications->service(), this, this);
+
+    connect(m_accountManager, &core::AccountManager::activeAccountChanged, this,
+            &MainWindow::switchAccount);
+    connect(m_accountManager, &core::AccountManager::accountKeepAliveChanged, this,
+            [this](const QString& id, bool keepAlive) {
+                if (!keepAlive && id != m_accountManager->activeAccountId()) {
+                    unloadInactiveNonKeepAliveViews();
+                } else if (keepAlive) {
+                    ensureWebView(id);
+                }
+            });
+    connect(m_accountBar, &AccountBar::removeAccountRequested, this,
+            &MainWindow::removeAccountAndStorage);
 
     syncAutostart();
     setupLock();
@@ -131,7 +165,11 @@ void MainWindow::connectActions()
 {
     connect(m_actions->showHide, &QAction::triggered, this, &MainWindow::toggleVisibility);
     connect(m_actions->newChat, &QAction::triggered, this, &MainWindow::promptNewChat);
-    connect(m_actions->reload, &QAction::triggered, this, [this] { m_webView->reload(); });
+    connect(m_actions->reload, &QAction::triggered, this, [this] {
+        if (auto* view = activeWebView()) {
+            view->reload();
+        }
+    });
     connect(m_actions->downloads, &QAction::triggered, m_downloads, &DownloadsHub::showWindow);
     m_actions->mute->setChecked(m_settings.muted());
     connect(m_actions->mute, &QAction::toggled, this, [this](bool on) { m_settings.setMuted(on); });
@@ -143,9 +181,21 @@ void MainWindow::connectActions()
     connect(m_actions->lock, &QAction::triggered, this, &MainWindow::requestLock);
     connect(&m_settings, &core::Settings::messageBlurLevelChanged, this,
             [this](int level) { m_actions->blurMessages->setChecked(level > 0); });
-    connect(m_actions->zoomIn, &QAction::triggered, this, [this] { m_webView->zoomStep(+1); });
-    connect(m_actions->zoomOut, &QAction::triggered, this, [this] { m_webView->zoomStep(-1); });
-    connect(m_actions->zoomReset, &QAction::triggered, this, [this] { m_webView->zoomReset(); });
+    connect(m_actions->zoomIn, &QAction::triggered, this, [this] {
+        if (auto* view = activeWebView()) {
+            view->zoomStep(+1);
+        }
+    });
+    connect(m_actions->zoomOut, &QAction::triggered, this, [this] {
+        if (auto* view = activeWebView()) {
+            view->zoomStep(-1);
+        }
+    });
+    connect(m_actions->zoomReset, &QAction::triggered, this, [this] {
+        if (auto* view = activeWebView()) {
+            view->zoomReset();
+        }
+    });
     connect(m_actions->fullScreen, &QAction::toggled, this, &MainWindow::setFullScreenMode);
     // Esc always leaves full screen, even if WhatsApp's own video control is
     // unreachable — only active while full screen so it never eats the page's
@@ -167,25 +217,107 @@ void MainWindow::connectActions()
     connect(&m_settings, &core::Settings::zoomFactorChanged, this, [this](double) { applyMinimumSize(); });
 }
 
-void MainWindow::connectWebView()
+void MainWindow::connectWebView(web::WebView* view)
 {
-    connect(m_webView, &web::WebView::unreadCountChanged, this, &MainWindow::handleUnread);
-    connect(m_webView, &web::WebView::fullScreenRequested, this,
+    const QString accountId = view->accountId();
+    connect(view, &web::WebView::unreadCountChanged, this,
+            [this, accountId](int count) { handleUnread(accountId, count); });
+    connect(view, &web::WebView::fullScreenRequested, this,
             [this](bool on) { m_actions->fullScreen->setChecked(on); });
-    connect(m_webView, &web::WebView::renderProcessGaveUp, this, &MainWindow::handleRenderProcessGaveUp);
-    connect(m_webView, &QWebEngineView::titleChanged, this,
-            [this](const QString& title) { setWindowTitle(title.isEmpty() ? u"WhatsApp"_s : title); });
-    connect(m_webView, &web::WebView::permissionPromptRequested, this,
-            [this](const QWebEnginePermission& permission) {
-                askPermission(this, permission, [this, permission](bool allow) {
-                    m_webView->permissions().answer(permission, allow);
+    connect(view, &web::WebView::renderProcessGaveUp, this,
+            [this, view] { handleRenderProcessGaveUp(view); });
+    connect(view, &QWebEngineView::titleChanged, this, [this, view](const QString& title) {
+        if (view == activeWebView()) {
+            setWindowTitle(title.isEmpty() ? u"WhatsApp"_s : title);
+        }
+    });
+    connect(view, &web::WebView::permissionPromptRequested, this,
+            [this, view](const QWebEnginePermission& permission) {
+                askPermission(this, permission, [view, permission](bool allow) {
+                    view->permissions().answer(permission, allow);
                 });
             });
-    connect(m_webView, &web::WebView::desktopMediaRequested, this,
+    connect(view, &web::WebView::desktopMediaRequested, this,
             [this](QWebEngineDesktopMediaRequest request) { handleDesktopMediaRequest(std::move(request)); });
-    connect(m_webView, &web::WebView::connectionChanged, m_tray, &TrayController::setConnected);
-    connect(m_webView, &web::WebView::settingsRequested, this, &MainWindow::showSettings);
-    connect(m_webView, &web::WebView::proxyAuthenticationRequired, this, &MainWindow::handleProxyAuth);
+    connect(view, &web::WebView::connectionChanged, this, [this, view](bool up) {
+        if (view == activeWebView()) {
+            m_tray->setConnected(up);
+        }
+    });
+    connect(view, &web::WebView::settingsRequested, this, &MainWindow::showSettings);
+    connect(view, &web::WebView::proxyAuthenticationRequired, this, &MainWindow::handleProxyAuth);
+}
+
+web::WebView* MainWindow::activeWebView() const
+{
+    return qobject_cast<web::WebView*>(m_webStack->currentWidget());
+}
+
+web::WebView* MainWindow::ensureWebView(const QString& accountId)
+{
+    if (web::WebView* existing = m_webViews.value(accountId, nullptr)) {
+        return existing;
+    }
+    auto* view = new web::WebView(m_settings, m_theme, accountId, this);
+    view->page()->setBackgroundColor(whatsappPageBackground(m_theme.isDark()));
+    view->setZoomMode(isMaximized() || isFullScreen());
+    connectWebView(view);
+    m_notifications->attachProfile(view->profile());
+    m_downloads->attachProfile(view->profile());
+    m_webViews.insert(accountId, view);
+    m_webStack->addWidget(view);
+    view->loadWhatsApp();
+    return view;
+}
+
+void MainWindow::switchAccount(const QString& accountId)
+{
+    web::WebView* target = ensureWebView(accountId);
+    m_webStack->setCurrentWidget(target);
+    target->setZoomMode(isMaximized() || isFullScreen());
+    const QString title = target->title();
+    setWindowTitle(title.isEmpty() ? u"WhatsApp"_s : title);
+    unloadInactiveNonKeepAliveViews();
+}
+
+void MainWindow::unloadInactiveNonKeepAliveViews()
+{
+    const QString& activeId = m_accountManager->activeAccountId();
+    const QStringList loadedIds = m_webViews.keys();
+    for (const QString& id : loadedIds) {
+        if (id == activeId) {
+            continue;
+        }
+        const auto acc = m_accountManager->accountById(id);
+        if (!acc || !acc->keepAlive) {
+            web::WebView* view = m_webViews.take(id);
+            m_webStack->removeWidget(view);
+            view->deleteLater();
+        }
+    }
+}
+
+void MainWindow::removeAccountAndStorage(const QString& accountId)
+{
+    if (m_accountManager->accounts().size() <= 1) {
+        return;
+    }
+    const QString dataPath = core::AccountManager::accountDataPath(accountId);
+    const QString cachePath = core::AccountManager::accountCachePath(accountId);
+    QStringList allowedRoots;
+    if (web::WebView* view = m_webViews.take(accountId)) {
+        allowedRoots = view->profile().storageRoots();
+        m_webStack->removeWidget(view);
+        view->deleteLater();
+    } else {
+        allowedRoots = {QStandardPaths::writableLocation(QStandardPaths::AppDataLocation),
+                        QStandardPaths::writableLocation(QStandardPaths::CacheLocation)};
+    }
+    m_unreadByAccount.remove(accountId);
+    m_accountManager->removeAccount(accountId);
+    updateTotalUnreadBadge();
+    core::removeDirectorySafely(dataPath, allowedRoots);
+    core::removeDirectorySafely(cachePath, allowedRoots);
 }
 
 // Screen sharing (getDisplayMedia). On Wayland the PipeWire desktop portal
@@ -374,7 +506,9 @@ void MainWindow::saveWindowState()
 
 void MainWindow::updateZoomMode()
 {
-    m_webView->setZoomMode(isMaximized() || isFullScreen());
+    if (auto* view = activeWebView()) {
+        view->setZoomMode(isMaximized() || isFullScreen());
+    }
 }
 
 void MainWindow::applyMinimumSize()
@@ -392,7 +526,9 @@ void MainWindow::setFullScreenMode(bool on)
         // already in the target state (e.g. a page-driven request while there).
         m_exitFullScreen->setEnabled(on);
         if (!on) {
-            m_webView->exitPageFullScreen();
+            if (auto* view = activeWebView()) {
+                view->exitPageFullScreen();
+            }
         }
         return;
     }
@@ -412,7 +548,9 @@ void MainWindow::setFullScreenMode(bool on)
         } else {
             showNormal();
         }
-        m_webView->exitPageFullScreen();
+        if (auto* view = activeWebView()) {
+            view->exitPageFullScreen();
+        }
     }
 }
 
@@ -429,7 +567,9 @@ void MainWindow::openChat(const QString& target)
     const QString invite = core::inviteCodeFromUrl(target);
     if (!invite.isEmpty()) {
         showAndRaise();
-        m_webView->openGroupInvite(invite);
+        if (auto* view = activeWebView()) {
+            view->openGroupInvite(invite);
+        }
         return;
     }
     // A channel link opens its preview the same way (issue #367); checked before
@@ -437,7 +577,9 @@ void MainWindow::openChat(const QString& target)
     const QString channel = core::channelCodeFromUrl(target);
     if (!channel.isEmpty()) {
         showAndRaise();
-        m_webView->openChannel(channel);
+        if (auto* view = activeWebView()) {
+            view->openChannel(channel);
+        }
         return;
     }
     const auto request = core::parseChatLink(target);
@@ -448,7 +590,9 @@ void MainWindow::openChat(const QString& target)
         return;
     }
     showAndRaise();
-    m_webView->openChat(*request);
+    if (auto* view = activeWebView()) {
+        view->openChat(*request);
+    }
 }
 
 void MainWindow::promptNewChat()
@@ -473,10 +617,14 @@ void MainWindow::showSettings()
         return;
     }
     if (!m_settingsDialog) {
-        const StoragePaths storage{m_webView->profile().cachePath(),
-                                   m_webView->profile().persistentStoragePath()};
+        auto* view = activeWebView();
+        if (!view) {
+            return;
+        }
+        const StoragePaths storage{view->profile().cachePath(),
+                                   view->profile().persistentStoragePath()};
         m_settingsDialog =
-            new SettingsDialog(m_settings, m_tray->isAvailable(), storage, m_webView->profile(), this);
+            new SettingsDialog(m_settings, m_tray->isAvailable(), storage, view->profile(), this);
         m_settingsDialog->setAttribute(Qt::WA_DeleteOnClose);
         connect(m_settingsDialog, &SettingsDialog::testNotificationRequested, m_notifications,
                 &NotificationHub::sendTest);
@@ -560,7 +708,9 @@ void MainWindow::lock()
         m_settingsDialog->close();
     }
     m_downloads->setSuppressed(true);
-    m_webView->closePopups();
+    for (web::WebView* view : std::as_const(m_webViews)) {
+        view->closePopups();
+    }
     // Close any modal dialog (About, New chat, proxy prompt, …) sitting above the
     // lock screen; an idle lock can fire inside its nested event loop and would
     // otherwise leave it on top, grabbing input, with the passcode field
@@ -596,7 +746,7 @@ void MainWindow::finalizeUnlock()
     m_failedAttempts = 0;
     m_throttleRemaining = 0;
     m_throttleTimer->stop();
-    m_stack->setCurrentWidget(m_webView);
+    m_stack->setCurrentWidget(m_webContainer);
     m_notifications->service().setLockSuppressed(false);
     m_downloads->setSuppressed(false);
     updateIdleTimer();
@@ -672,7 +822,11 @@ void MainWindow::toggleTheme()
 
 void MainWindow::showAbout()
 {
-    AboutDialog dialog(m_settings, m_webView->userAgent(), m_webView->page(), this);
+    auto* view = activeWebView();
+    if (!view) {
+        return;
+    }
+    AboutDialog dialog(m_settings, view->userAgent(), view->page(), this);
     dialog.exec();
 }
 
@@ -685,16 +839,27 @@ void MainWindow::syncAutostart()
     }
 }
 
-void MainWindow::handleUnread(int count)
+void MainWindow::handleUnread(const QString& accountId, int count)
 {
-    m_tray->setUnreadCount(count); // unread shows on the tray; the window keeps the colour logo
+    m_unreadByAccount.insert(accountId, count);
+    m_accountBar->setUnreadCount(accountId, count);
+    updateTotalUnreadBadge();
+}
+
+void MainWindow::updateTotalUnreadBadge()
+{
+    int total = 0;
+    for (int c : std::as_const(m_unreadByAccount)) {
+        total += c;
+    }
+    m_tray->setUnreadCount(total); // unread shows on the tray; the window keeps the colour logo
     // Also surface it on the launcher/taskbar button where the desktop supports it
     // (FEATURES T8, issue #122). The app id matches the desktop file GNOME/KDE use,
     // including the snapd-exported name under a snap.
-    platform::setLauncherCount(QGuiApplication::desktopFileName(), count);
+    platform::setLauncherCount(QGuiApplication::desktopFileName(), total);
 }
 
-void MainWindow::handleRenderProcessGaveUp()
+void MainWindow::handleRenderProcessGaveUp(web::WebView* view)
 {
     showAndRaise();
     const auto choice =
@@ -704,7 +869,9 @@ void MainWindow::handleRenderProcessGaveUp()
                                  "Privacy & Advanced to find the log."),
                               QMessageBox::Retry | QMessageBox::Close, QMessageBox::Retry);
     if (choice == QMessageBox::Retry) {
-        m_webView->reload();
+        if (view) {
+            view->reload();
+        }
     } else {
         quit();
     }
@@ -714,8 +881,10 @@ void MainWindow::handleRenderProcessGaveUp()
 
 void MainWindow::clearCache()
 {
-    m_webView->profile().clearHttpCache();
-    qCInfo(lcUi) << "http cache cleared";
+    if (auto* view = activeWebView()) {
+        view->profile().clearHttpCache();
+        qCInfo(lcUi) << "http cache cleared for" << view->accountId();
+    }
 }
 
 void MainWindow::confirmClearSession()

@@ -7,6 +7,7 @@
 #include <QPointer>
 
 #include <memory>
+#include <unordered_map>
 
 namespace whatsie::core {
 class DownloadModel;
@@ -15,14 +16,14 @@ class Settings;
 } // namespace whatsie::core
 namespace whatsie::web {
 class DownloadController;
-class WebView;
+class WebProfile;
 } // namespace whatsie::web
 
 namespace whatsie::ui {
 
 class DownloadsDialog;
 
-/// Owns the download model/controller/window and turns finished downloads
+/// Owns the download model/controllers/window and turns finished downloads
 /// into notifications whose click opens the file (FEATURES M8).
 class DownloadsHub : public QObject
 {
@@ -30,9 +31,12 @@ class DownloadsHub : public QObject
     Q_DISABLE_COPY_MOVE(DownloadsHub)
 
 public:
-    DownloadsHub(core::Settings& settings, core::NotificationService& notifications, web::WebView& view,
+    DownloadsHub(core::Settings& settings, core::NotificationService& notifications,
                  QWidget* dialogParent, QObject* parent = nullptr);
     ~DownloadsHub() override;
+
+    void attachProfile(web::WebProfile& profile);
+    void detachProfile(web::WebProfile& profile);
 
     void showWindow();
     /// Close the downloads window if open (used when locking, FEATURES P1).
@@ -51,7 +55,7 @@ private:
     core::NotificationService& m_notifications;
     QWidget* m_dialogParent;
     std::unique_ptr<core::DownloadModel> m_model;
-    std::unique_ptr<web::DownloadController> m_controller;
+    std::unordered_map<web::WebProfile*, std::unique_ptr<web::DownloadController>> m_controllers;
     QPointer<DownloadsDialog> m_dialog;
     QHash<quint64, quint64> m_notificationToDownload;
     bool m_suppressed = false;

@@ -50,11 +50,12 @@ namespace {
 const QUrl kWhatsAppUrl(u"https://web.whatsapp.com/"_s);
 } // namespace
 
-WebView::WebView(core::Settings& settings, core::ThemeService& theme, QWidget* parent)
+WebView::WebView(core::Settings& settings, core::ThemeService& theme,
+                 const QString& accountId, QWidget* parent)
     : QWebEngineView(parent)
     , m_settings(settings)
     , m_theme(theme)
-    , m_profile(new WebProfile(settings, theme, this))
+    , m_profile(new WebProfile(settings, theme, accountId, this))
     , m_page(new WebPage(*m_profile, this))
     , m_permissions(new PermissionController(this))
 {
@@ -479,6 +480,11 @@ void WebView::handleProxyAuth(QAuthenticator* authenticator, const QString& prox
         return;
     }
     Q_EMIT proxyAuthenticationRequired(proxyHost, authenticator);
+}
+
+const QString& WebView::accountId() const
+{
+    return m_profile->accountId();
 }
 
 void WebView::loadWhatsApp()

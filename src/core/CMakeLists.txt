@@ -2,6 +2,8 @@
 # MUST NOT link Widgets, WebEngine, Network UI, or anything in ui/web/platform.
 
 qt_add_library(whatsie_core STATIC
+    accounts/account_manager.cpp
+    accounts/account_manager.h
     app_lock.cpp
     app_lock.h
     chromium_flags.cpp

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QMainWindow>
 #include <QPointer>
 
@@ -10,6 +11,7 @@ class QStackedWidget;
 class QTimer;
 
 namespace whatsie::core {
+class AccountManager;
 class DndController;
 class Settings;
 class ThemeService;
@@ -21,6 +23,7 @@ class WebView;
 
 namespace whatsie::ui {
 
+class AccountBar;
 class Actions;
 class DownloadsHub;
 class NotificationHub;
@@ -66,7 +69,13 @@ protected:
 private:
     void setupUi();
     void connectActions();
-    void connectWebView();
+    void connectWebView(web::WebView* view);
+    [[nodiscard]] web::WebView* activeWebView() const;
+    web::WebView* ensureWebView(const QString& accountId);
+    void switchAccount(const QString& accountId);
+    void unloadInactiveNonKeepAliveViews();
+    void removeAccountAndStorage(const QString& accountId);
+    void updateTotalUnreadBadge();
     void restoreWindowState();
     void saveWindowState();
     void maybeShowGpuFallbackNotice();
@@ -74,8 +83,8 @@ private:
     void updateZoomMode();
     void applyMinimumSize();
     void setFullScreenMode(bool on);
-    void handleUnread(int count);
-    void handleRenderProcessGaveUp();
+    void handleUnread(const QString& accountId, int count);
+    void handleRenderProcessGaveUp(web::WebView* view);
     void handleDesktopMediaRequest(QWebEngineDesktopMediaRequest request);
     void handleProxyAuth(const QString& proxyHost, QAuthenticator* authenticator);
     void syncAutostart();
@@ -93,7 +102,12 @@ private:
 
     core::Settings& m_settings;
     core::ThemeService& m_theme;
-    web::WebView* m_webView = nullptr;
+    core::AccountManager* m_accountManager = nullptr;
+    AccountBar* m_accountBar = nullptr;
+    QWidget* m_webContainer = nullptr;
+    QStackedWidget* m_webStack = nullptr;
+    QHash<QString, web::WebView*> m_webViews;
+    QHash<QString, int> m_unreadByAccount;
     Actions* m_actions = nullptr;
     core::DndController* m_dnd = nullptr;
     TrayController* m_tray = nullptr;

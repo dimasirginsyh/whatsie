@@ -32,8 +32,11 @@ class WebView : public QWebEngineView
     Q_DISABLE_COPY_MOVE(WebView)
 
 public:
-    WebView(core::Settings& settings, core::ThemeService& theme, QWidget* parent = nullptr);
+    WebView(core::Settings& settings, core::ThemeService& theme,
+            const QString& accountId = {}, QWidget* parent = nullptr);
     ~WebView() override;
+
+    [[nodiscard]] const QString& accountId() const;
 
     /// Navigates to WhatsApp Web (idempotent).
     void loadWhatsApp();

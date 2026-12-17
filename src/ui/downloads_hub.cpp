@@ -7,7 +7,7 @@
 #include "ui/downloads_dialog.h"
 #include "ui/logging.h"
 #include "web/download_controller.h"
-#include "web/web_view.h"
+#include "web/web_profile.h"
 
 #include <QDesktopServices>
 #include <QFileInfo>
@@ -20,20 +20,13 @@ using whatsie::core::DownloadState;
 namespace whatsie::ui {
 
 DownloadsHub::DownloadsHub(core::Settings& settings, core::NotificationService& notifications,
-                           web::WebView& view, QWidget* dialogParent, QObject* parent)
+                           QWidget* dialogParent, QObject* parent)
     : QObject(parent)
     , m_settings(settings)
     , m_notifications(notifications)
     , m_dialogParent(dialogParent)
     , m_model(std::make_unique<core::DownloadModel>())
-    , m_controller(
-          std::make_unique<web::DownloadController>(view.profile(), settings, *m_model, dialogParent))
 {
-    connect(m_controller.get(), &web::DownloadController::downloadStarted, this, [this](quint64) {
-        if (m_settings.showDownloadsOnStart()) {
-            showWindow();
-        }
-    });
     connect(m_model.get(), &core::DownloadModel::entryFinished, this,
             [this](quint64 id, DownloadState state) {
                 if (state == DownloadState::Completed || state == DownloadState::Failed) {
@@ -51,6 +44,26 @@ DownloadsHub::DownloadsHub(core::Settings& settings, core::NotificationService& 
 }
 
 DownloadsHub::~DownloadsHub() = default;
+
+void DownloadsHub::attachProfile(web::WebProfile& profile)
+{
+    if (m_controllers.contains(&profile)) {
+        return;
+    }
+    auto controller = std::make_unique<web::DownloadController>(profile, m_settings, *m_model, m_dialogParent);
+    connect(controller.get(), &web::DownloadController::downloadStarted, this, [this](quint64) {
+        if (m_settings.showDownloadsOnStart()) {
+            showWindow();
+        }
+    });
+    m_controllers.emplace(&profile, std::move(controller));
+    connect(&profile, &QObject::destroyed, this, [this, p = &profile] { m_controllers.erase(p); });
+}
+
+void DownloadsHub::detachProfile(web::WebProfile& profile)
+{
+    m_controllers.erase(&profile);
+}
 
 void DownloadsHub::showWindow()
 {
@@ -114,7 +127,10 @@ void DownloadsHub::perform(quint64 id, DownloadsDelegate::Action action)
         }
         break;
     case DownloadsDelegate::Action::Cancel:
-        m_controller->cancel(id);
+        for (auto& [profile, controller] : m_controllers) {
+            Q_UNUSED(profile);
+            controller->cancel(id);
+        }
         break;
     case DownloadsDelegate::Action::Remove:
         m_model->remove(id);

@@ -25,9 +25,11 @@ class WebProfile : public QWebEngineProfile
     Q_DISABLE_COPY_MOVE(WebProfile)
 
 public:
-    explicit WebProfile(core::Settings& settings, core::ThemeService& theme, QObject* parent = nullptr);
+    explicit WebProfile(core::Settings& settings, core::ThemeService& theme,
+                        const QString& accountId = {}, QObject* parent = nullptr);
     ~WebProfile() override;
 
+    [[nodiscard]] const QString& accountId() const { return m_accountId; }
     [[nodiscard]] core::Settings& appSettings() { return m_settings; }
     [[nodiscard]] Bridge& bridge() { return *m_bridge; }
     [[nodiscard]] ScriptBundle& scripts() { return *m_scripts; }
@@ -46,6 +48,7 @@ private:
 
     core::Settings& m_settings;
     core::ThemeService& m_theme;
+    QString m_accountId;
     std::unique_ptr<Bridge> m_bridge;
     std::unique_ptr<ScriptBundle> m_scripts;
 };

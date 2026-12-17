@@ -164,16 +164,32 @@ jobs:
             "${{ steps.rpm.outputs.path }}" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
-      - name: Publish DNF/RPM repository to gh-pages
+      - name: Publish DNF/RPM repository to gh-pages (via GitHub Releases for >100MB RPM)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [ -n "${{ steps.ver.outputs.tag }}" ]; then
+            rel_tag="${{ steps.ver.outputs.tag }}"
+          else
+            rel_tag="rpm-latest"
+            gh release view "$rel_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+              || gh release create "$rel_tag" --repo "$GITHUB_REPOSITORY" \
+                   --prerelease --title "Latest Linux RPM Build" \
+                   --notes "Rolling RPM build for DNF auto-updates."
+            gh release upload "$rel_tag" "${{ steps.rpm.outputs.path }}" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+
           mkdir -p dnf-repo
           cp "${{ steps.rpm.outputs.path }}" dnf-repo/
-          createrepo_c dnf-repo/
+          createrepo_c --baseurl "https://github.com/${GITHUB_REPOSITORY}/releases/download/${rel_tag}" dnf-repo/
+          rm -f dnf-repo/*.rpm
+
           cd dnf-repo
           git init -b gh-pages
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "chore(rpm): publish whatsie ${{ steps.ver.outputs.ver }}"
+          git commit -m "chore(rpm): publish repodata for whatsie ${{ steps.ver.outputs.ver }}"
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git push --force origin gh-pages
